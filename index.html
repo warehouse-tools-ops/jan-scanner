@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>JAN読み取り</title>
+<style>
+  :root { --bg: #000; --text: #fff; --sub: #c7cbd1; --accent: #22c55e; --error: #f87171; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+               font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; overflow: hidden; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  /* 読み取り枠：横長のバーコード向け */
+  .frame { position: fixed; left: 50%; top: 45%; width: min(80vw, 640px); height: min(30vw, 240px);
+           transform: translate(-50%, -50%); border: 4px solid rgba(255,255,255,.9); border-radius: 16px;
+           box-shadow: 0 0 0 100vmax rgba(0,0,0,.45); transition: border-color .15s; }
+  .frame::after { content: ""; position: absolute; left: 6%; right: 6%; top: 50%; height: 2px;
+                  background: rgba(239,68,68,.85); }
+  .frame.ok { border-color: var(--accent); }
+  .top, .bottom { position: fixed; left: 0; right: 0; padding: 16px; text-align: center; }
+  .top { top: 0; padding-top: max(16px, env(safe-area-inset-top)); font-size: 20px; font-weight: 700;
+         text-shadow: 0 1px 4px rgba(0,0,0,.8); }
+  .bottom { bottom: 0; padding-bottom: max(20px, env(safe-area-inset-bottom)); display: grid; gap: 12px; justify-items: center; }
+  #msg { font-size: 17px; color: var(--sub); text-shadow: 0 1px 4px rgba(0,0,0,.8); min-height: 1.5em; line-height: 1.6; }
+  #msg.error { color: var(--error); }
+  #msg.ok { color: var(--accent); font-size: 26px; font-weight: 700; }
+  button { font: inherit; font-size: 18px; color: #111; background: #fff; border: 0; border-radius: 12px;
+           padding: 14px 28px; min-height: 52px; cursor: pointer; }
+  .help { max-width: 560px; margin: 0 auto; background: rgba(30,30,30,.92); border-radius: 14px; padding: 16px 18px;
+          font-size: 15px; line-height: 1.7; text-align: left; color: #e5e7eb; }
+  .help b { color: #fff; }
+</style>
+</head>
+<body>
+<video id="video" playsinline muted autoplay></video>
+<div class="frame" id="frame"></div>
+<div class="top">バーコードを枠に入れてください</div>
+<div class="bottom">
+  <div id="msg">カメラを起動しています…</div>
+  <div id="help" class="help" hidden></div>
+  <button id="back" type="button">キャンセル（戻る）</button>
+</div>
+
+<!-- バーコード読み取りの部品（ZXing）。integrity で中身が改ざんされていないことを確かめる -->
+<script src="https://cdn.jsdelivr.net/npm/@zxing/browser@0.1.5/umd/zxing-browser.min.js"
+        integrity="sha384-ylLhng89kD62+PVK1cjm4rAYg69zDlGrbbSfAE2Eb8Xqf8RoAQCMcRoUXZh7pAPC"
+        crossorigin="anonymous"></script>
+<script>
+'use strict';
+/*
+ * 入荷商品ビューア（GAS）から ?return=<WebアプリのURL> 付きで開かれる。
+ * JAN を読み取ったら、その URL に ?q=<JAN> を付けて戻る。
+ * 戻り先は Google Apps Script の Web アプリの URL だけに限る（ほかのサイトへは飛ばない）。
+ */
+const $ = id => document.getElementById(id);
+
+function returnUrl() {
+  const raw = new URLSearchParams(location.search).get('return') || '';
+  try {
+    const u = new URL(raw);
+    const ok = u.protocol === 'https:' && u.hostname === 'script.google.com' &&
+               /^\/(a\/macros\/[^/]+|macros)\/s\/[A-Za-z0-9_-]+\/(exec|dev)$/.test(u.pathname);
+    return ok ? u : null;
+  } catch (e) { return null; }
+}
+const RETURN = returnUrl();
+
+function goBack(jan) {
+  if (!RETURN) { history.back(); return; }
+  const u = new URL(RETURN.href);
+  u.search = '';
+  u.searchParams.set('page', 'index');
+  if (jan) u.searchParams.set('q', jan);
+  location.replace(u.href);          // 「戻る」でこの画面に戻ってこないように replace
+}
+$('back').onclick = () => goBack('');
+
+function setMsg(text, cls) { $('msg').textContent = text; $('msg').className = cls || ''; }
+function showHelp(html) { $('help').innerHTML = html; $('help').hidden = false; }
+
+// JAN（EAN-13 / EAN-8）のチェックデジットを確かめる
+function validJan(s) {
+  if (!/^(\d{8}|\d{13})$/.test(s)) return false;
+  const d = s.split('').map(Number), check = d.pop();
+  const sum = d.reverse().reduce((a, n, i) => a + n * (i % 2 === 0 ? 3 : 1), 0);
+  return (10 - sum % 10) % 10 === check;
+}
+
+// 読み取れたときの「ピッ」（鳴らせない端末では無音のまま）
+function beep() {
+  try {
+    const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+    const ctx = new C(), o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'square'; o.frequency.value = 1800; g.gain.value = 0.15;
+    o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.12);
+  } catch (e) {}
+}
+
+let controls = null, done = false, last = '', count = 0;
+
+function onResult(result) {
+  if (done || !result) return;
+  const text = String(result.getText ? result.getText() : result.text || '').trim();
+  if (!validJan(text)) return;
+  // 読み間違いを防ぐため、同じ番号が 2 回続いたら確定
+  if (text === last) count++; else { last = text; count = 1; }
+  if (count < 2) return;
+  done = true;
+  $('frame').classList.add('ok');
+  setMsg(text, 'ok');
+  beep();
+  if (controls) { try { controls.stop(); } catch (e) {} }
+  setTimeout(() => goBack(text), 350);
+}
+
+async function start() {
+  if (!RETURN) {
+    setMsg('入荷商品ビューアの「📷」ボタンから開いてください。', 'error');
+    $('back').textContent = '戻る';
+    return;
+  }
+  if (!window.ZXingBrowser) {
+    setMsg('読み取りの部品を読み込めませんでした。', 'error');
+    showHelp('インターネットにつながっているか確認して、もう一度開いてください。<br>' +
+             '社内のネットワークで <b>cdn.jsdelivr.net</b> が止められている場合も、この表示になります。');
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setMsg('このブラウザではカメラを使えません。', 'error');
+    showHelp('iPad の <b>Safari</b> で開いてください。');
+    return;
+  }
+  try {
+    const reader = new ZXingBrowser.BrowserMultiFormatOneDReader();   // 1次元バーコード（JAN を含む）
+    controls = await reader.decodeFromConstraints({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+    }, $('video'), (result) => onResult(result));
+    setMsg('かざすと自動で読み取ります（10〜15cm 離すとピントが合いやすいです）');
+  } catch (e) {
+    const name = e && e.name || '';
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      setMsg('カメラの使用が許可されていません。', 'error');
+      showHelp('アドレスバー左の <b>「ぁあ」</b>（または ≡）→ <b>「Webサイトの設定」</b> → <b>「カメラ」</b> を <b>「許可」</b> にして、' +
+               'このページを開き直してください。<br>または iPad の <b>「設定」→「アプリ」→「Safari」→「カメラ」</b> を「許可」にします。');
+    } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+      setMsg('カメラが見つかりません。', 'error');
+    } else if (name === 'NotReadableError') {
+      setMsg('カメラをほかのアプリが使っています。ほかのアプリを閉じてからもう一度開いてください。', 'error');
+    } else {
+      setMsg('カメラを起動できませんでした：' + (e && e.message || e), 'error');
+    }
+  }
+}
+
+// 別のアプリに切り替えたらカメラを止め、戻ってきたら再開する
+document.addEventListener('visibilitychange', () => {
+  if (done) return;
+  if (document.hidden) { if (controls) { try { controls.stop(); } catch (e) {} controls = null; } }
+  else if (!controls) start();
+});
+
+start();
+</script>
+</body>
+</html>
