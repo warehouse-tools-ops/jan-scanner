@@ -35,7 +35,7 @@
 <body>
 <video id="video" playsinline muted autoplay></video>
 <div class="frame" id="frame"></div>
-<div class="top">バーコードを枠に入れてください</div>
+<div class="top" id="title">バーコードを枠に入れてください</div>
 <div class="bottom">
   <div id="msg">カメラを起動しています…</div>
   <div id="help" class="help" hidden></div>
@@ -51,6 +51,7 @@
 /*
  * 入荷商品ビューア（GAS）から ?return=<WebアプリのURL> 付きで開かれる。
  * JAN を読み取ったら、その URL に ?q=<JAN> を付けて戻る。
+ * ?mode=ship のときは出荷検品から開かれ、送り状番号（ヤマト・日本郵便の NW-7 など）を読んで出荷検品に戻る。
  * 戻り先は Google Apps Script の Web アプリの URL だけに限る（ほかのサイトへは飛ばない）。
  */
 const $ = id => document.getElementById(id);
@@ -65,12 +66,14 @@ function returnUrl() {
   } catch (e) { return null; }
 }
 const RETURN = returnUrl();
+const MODE = new URLSearchParams(location.search).get('mode') === 'ship' ? 'ship' : 'jan';
+if (MODE === 'ship') $('title').textContent = '送り状のバーコードを枠に入れてください';
 
 function goBack(jan) {
   if (!RETURN) { history.back(); return; }
   const u = new URL(RETURN.href);
   u.search = '';
-  u.searchParams.set('page', 'index');
+  u.searchParams.set('page', MODE === 'ship' ? 'ship' : 'index');
   if (jan) u.searchParams.set('q', jan);
   location.replace(u.href);          // 「戻る」でこの画面に戻ってこないように replace
 }
@@ -99,10 +102,27 @@ function beep() {
 
 let controls = null, done = false, last = '', count = 0;
 
+// 送り状番号：数字 11〜12 桁、または英字 2 文字＋数字 10 桁（出荷検品と同じ形）
+// NW-7 の開始・終了文字（A〜D）が付いて読めた場合は外す
+function shipKey(raw) {
+  let s = String(raw || '').toUpperCase().replace(/[\s\-]/g, '');
+  const m = s.match(/^[A-D](\d{11,12})[A-D]$/);
+  if (m) s = m[1];
+  return /^(?:\d{11,12}|[A-Z]{2}\d{10})$/.test(s) ? s : '';
+}
+
+let hintShown = false;
 function onResult(result) {
   if (done || !result) return;
-  const text = String(result.getText ? result.getText() : result.text || '').trim();
-  if (!validJan(text)) return;
+  let text = String(result.getText ? result.getText() : result.text || '').trim();
+  if (MODE === 'ship') {
+    const k = shipKey(text);
+    if (!k) {
+      if (validJan(text) && !hintShown) { hintShown = true; setMsg('商品のバーコードです。送り状のバーコードを読んでください', 'error'); }
+      return;
+    }
+    text = k;
+  } else if (!validJan(text)) return;
   // 読み間違いを防ぐため、同じ番号が 2 回続いたら確定
   if (text === last) count++; else { last = text; count = 1; }
   if (count < 2) return;
@@ -132,12 +152,16 @@ async function start() {
     return;
   }
   try {
-    const reader = new ZXingBrowser.BrowserMultiFormatOneDReader();   // 1次元バーコード（JAN を含む）
+    // 読むバーコードの種類：JAN（EAN-13/8）、送り状は NW-7（Codabar）・ITF・Code128・Code39
+    // ※ NW-7 は指定しないと読まないため、種類を明示する（2 = DecodeHintType.POSSIBLE_FORMATS）
+    const F = ZXingBrowser.BarcodeFormat;
+    const formats = MODE === 'ship' ? [F.CODABAR, F.ITF, F.CODE_128, F.CODE_39, F.EAN_13] : [F.EAN_13, F.EAN_8];
+    const reader = new ZXingBrowser.BrowserMultiFormatOneDReader(new Map([[2, formats]]));
     controls = await reader.decodeFromConstraints({
       audio: false,
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
     }, $('video'), (result) => onResult(result));
-    setMsg('かざすと自動で読み取ります（10〜15cm 離すとピントが合いやすいです）');
+    if (!done && !hintShown) setMsg('かざすと自動で読み取ります（10〜15cm 離すとピントが合いやすいです）');
   } catch (e) {
     const name = e && e.name || '';
     if (name === 'NotAllowedError' || name === 'SecurityError') {
