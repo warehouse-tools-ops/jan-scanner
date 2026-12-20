@@ -42,9 +42,10 @@
   <button id="back" type="button">キャンセル（戻る）</button>
 </div>
 
-<!-- バーコード読み取りの部品（ZXing）。integrity で中身が改ざんされていないことを確かめる -->
-<script src="https://cdn.jsdelivr.net/npm/@zxing/browser@0.1.5/umd/zxing-browser.min.js"
-        integrity="sha384-ylLhng89kD62+PVK1cjm4rAYg69zDlGrbbSfAE2Eb8Xqf8RoAQCMcRoUXZh7pAPC"
+<!-- バーコード読み取りの部品（ZXing）。integrity で中身が改ざんされていないことを確かめる
+     ※ zxing-wasm とも比べたが、実際の送り状の画像ではこちらの方が読めた数が多かった -->
+<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"
+        integrity="sha384-BzBxP10ZE72aitqj5UMmUsbKFliP/DZqA8Wq+BNNhlIJDGoEd1tpkMYXOg9+n6sB"
         crossorigin="anonymous"></script>
 <script>
 'use strict';
@@ -100,7 +101,7 @@ function beep() {
   } catch (e) {}
 }
 
-let controls = null, done = false, last = '', count = 0;
+let done = false, last = '', count = 0;
 
 // 送り状番号：数字 11〜12 桁、または英字 2 文字＋数字 10 桁（出荷検品と同じ形）
 // NW-7 の開始・終了文字（A〜D）が付いて読めた場合は外す
@@ -112,9 +113,9 @@ function shipKey(raw) {
 }
 
 let hintShown = false, lastOther = '';
-function onResult(result) {
-  if (done || !result) return;
-  let text = String(result.getText ? result.getText() : result.text || '').trim();
+function onResult(rawText, fmt) {
+  if (done || !rawText) return;
+  let text = String(rawText).trim();
   if (MODE === 'ship') {
     const k = shipKey(text);
     if (!k) {
@@ -123,7 +124,6 @@ function onResult(result) {
       } else if (text !== lastOther) {
         // 送り状番号の形ではない内容が読めた：原因を調べられるように、読めた内容を表示する
         lastOther = text; hintShown = true;
-        const fmt = result.getBarcodeFormat ? (ZXingBrowser.BarcodeFormat[result.getBarcodeFormat()] || '') : '';
         setMsg('読めた内容：' + text + (fmt ? '（' + fmt + '）' : '') + '　※送り状番号の形ではありません', 'error');
       }
       return;
@@ -137,17 +137,102 @@ function onResult(result) {
   $('frame').classList.add('ok');
   setMsg(text, 'ok');
   beep();
-  if (controls) { try { controls.stop(); } catch (e) {} }
+  stopCamera();
   setTimeout(() => goBack(text), 350);
+}
+
+// ---- カメラと読み取りのループ ----
+let stream = null, timer = 0, busy = false, tick = 0, reader = null, hints = null;
+const canvas = document.createElement('canvas');
+const ctx2d = canvas.getContext('2d', { willReadFrequently: true });
+
+// 送り状のバーコードは横に長く背が低いので、4°以上傾くと読めなくなる。
+// 毎回少しずつ角度を変えて（まっすぐに直して）読む
+// 90° は縦向きに貼られたバーコード用
+const ANGLES = [0, 4, -4, 8, -8, 12, -12, 90];
+
+function setupReader() {
+  const F = ZXing.BarcodeFormat, H = ZXing.DecodeHintType;
+  // 読むバーコードの種類：JAN（EAN-13/8）、送り状は NW-7（Codabar）・ITF・Code128・Code39
+  const formats = MODE === 'ship' ? [F.CODABAR, F.ITF, F.CODE_128, F.CODE_39, F.EAN_13] : [F.EAN_13, F.EAN_8];
+  hints = new Map([[H.POSSIBLE_FORMATS, formats], [H.TRY_HARDER, true]]);
+  reader = new ZXing.MultiFormatOneDReader(hints);
+}
+
+// 画像（ImageData）から読む。読めなければ null
+function decode(img) {
+  const d = img.data, n = img.width * img.height, lum = new Uint8ClampedArray(n);
+  for (let i = 0, j = 0; i < n; i++, j += 4) lum[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8;
+  try {
+    const bmp = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.RGBLuminanceSource(lum, img.width, img.height)));
+    const r = reader.decode(bmp, hints);
+    return { text: r.getText(), format: ZXing.BarcodeFormat[r.getBarcodeFormat()] || '' };
+  } catch (e) { return null; }
+  finally { try { reader.reset(); } catch (e) {} }
+}
+
+function stopCamera() {
+  clearTimeout(timer); timer = 0;
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+}
+
+// 画面の枠（読み取り枠）が、カメラ映像のどこに当たるかを計算する（映像は画面いっぱいに拡大表示している）
+function frameRectInVideo(v) {
+  const vw = v.videoWidth, vh = v.videoHeight;
+  const sw = window.innerWidth, sh = window.innerHeight;
+  const scale = Math.max(sw / vw, sh / vh);
+  const offX = (vw * scale - sw) / 2, offY = (vh * scale - sh) / 2;
+  const r = $('frame').getBoundingClientRect();
+  const padY = r.height * 0.5, padX = r.width * 0.3;  // 枠より広めに読む（バーコードが枠からはみ出していても読めるように）
+  let x = (r.left - padX + offX) / scale, y = (r.top - padY + offY) / scale;
+  let w = (r.width + padX * 2) / scale, h = (r.height + padY * 2) / scale;
+  x = Math.max(0, x); y = Math.max(0, y); w = Math.min(vw - x, w); h = Math.min(vh - y, h);
+  return { x, y, w, h };
+}
+
+function scanOnce() {
+  const v = $('video');
+  if (done || !stream || busy || v.readyState < 2 || !v.videoWidth) return;
+  busy = true;
+  try {
+    tick++;
+    // 基本は「枠のまわり」を拡大して、角度を変えながら読む。3回に1回は映像全体を読む（こちらも角度を変える）
+    const full = (tick % 3 === 0);
+    const angle = ANGLES[tick % ANGLES.length];          // 3 と 8 は割り切れないので、全部の組み合わせを順に試す
+    const r = full ? { x: 0, y: 0, w: v.videoWidth, h: v.videoHeight } : frameRectInVideo(v);
+    const zoom = full ? Math.min(1, 1280 / r.w) : Math.min(2, Math.max(1, 1280 / r.w));
+    const sideways = Math.abs(angle) === 90;           // 縦向き用は、回転後の縦横を入れ替える
+    const cw = Math.round(r.w * zoom), ch = Math.round(r.h * zoom);
+    canvas.width = sideways ? ch : cw; canvas.height = sideways ? cw : ch;
+    ctx2d.save();
+    ctx2d.fillStyle = '#fff'; ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+    ctx2d.translate(canvas.width / 2, canvas.height / 2);
+    ctx2d.rotate(-angle * Math.PI / 180);
+    ctx2d.translate(-cw / 2, -ch / 2);
+    ctx2d.drawImage(v, r.x, r.y, r.w, r.h, 0, 0, cw, ch);
+    ctx2d.restore();
+    const hit = decode(ctx2d.getImageData(0, 0, canvas.width, canvas.height));
+    if (hit) onResult(hit.text, hit.format);
+  } catch (e) {
+    console.log('読み取りエラー', e);
+  } finally {
+    busy = false;
+  }
+}
+
+function loop() {
+  if (done || !stream) return;
+  scanOnce();
+  if (!done && stream) timer = setTimeout(loop, 40);
 }
 
 async function start() {
   if (!RETURN) {
-    setMsg('入荷商品ビューアの「📷」ボタンから開いてください。', 'error');
+    setMsg(MODE === 'ship' ? '出荷検品の「📷 送り状」ボタンから開いてください。' : '入荷商品ビューアの「📷」ボタンから開いてください。', 'error');
     $('back').textContent = '戻る';
     return;
   }
-  if (!window.ZXingBrowser) {
+  if (!window.ZXing) {
     setMsg('読み取りの部品を読み込めませんでした。', 'error');
     showHelp('インターネットにつながっているか確認して、もう一度開いてください。<br>' +
              '社内のネットワークで <b>cdn.jsdelivr.net</b> が止められている場合も、この表示になります。');
@@ -158,22 +243,27 @@ async function start() {
     showHelp('iPad の <b>Safari</b> で開いてください。');
     return;
   }
+  if (!reader) setupReader();
   try {
-    // 読むバーコードの種類：JAN（EAN-13/8）、送り状は NW-7（Codabar）・ITF・Code128・Code39
-    // ※ NW-7 は指定しないと読まないため、種類を明示する（2 = DecodeHintType.POSSIBLE_FORMATS）
-    const F = ZXingBrowser.BarcodeFormat;
-    const formats = MODE === 'ship' ? [F.CODABAR, F.ITF, F.CODE_128, F.CODE_39, F.EAN_13] : [F.EAN_13, F.EAN_8];
-    // 3 = DecodeHintType.TRY_HARDER：横向き（縦に貼られたバーコード）や細いバーも時間をかけて探す
-    const reader = new ZXingBrowser.BrowserMultiFormatOneDReader(new Map([[2, formats], [3, true]]),
-                                                                 { delayBetweenScanAttempts: 150 });
-    controls = await reader.decodeFromConstraints({
+    stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
-    }, $('video'), (result) => onResult(result));
+    });
+    // ピントを合わせ続ける（対応している端末だけ）
+    try {
+      const track = stream.getVideoTracks()[0];
+      const caps = track.getCapabilities ? track.getCapabilities() : {};
+      if (caps.focusMode && caps.focusMode.includes('continuous')) await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+    } catch (e) {}
+    const v = $('video');
+    v.srcObject = stream;
+    await v.play().catch(() => {});
     if (!done && !hintShown) setMsg(MODE === 'ship'
-      ? '送り状の番号のバーコードをかざしてください（バーコードを枠の横いっぱいに・10〜20cm 離す）'
+      ? '送り状のバーコードをかざしてください（枠の横いっぱいに・15〜20cm 離す）'
       : 'かざすと自動で読み取ります（10〜15cm 離すとピントが合いやすいです）');
+    loop();
   } catch (e) {
+    stopCamera();
     const name = e && e.name || '';
     if (name === 'NotAllowedError' || name === 'SecurityError') {
       setMsg('カメラの使用が許可されていません。', 'error');
@@ -192,8 +282,8 @@ async function start() {
 // 別のアプリに切り替えたらカメラを止め、戻ってきたら再開する
 document.addEventListener('visibilitychange', () => {
   if (done) return;
-  if (document.hidden) { if (controls) { try { controls.stop(); } catch (e) {} controls = null; } }
-  else if (!controls) start();
+  if (document.hidden) stopCamera();
+  else if (!stream) start();
 });
 
 start();
