@@ -106,19 +106,26 @@ let controls = null, done = false, last = '', count = 0;
 // NW-7 の開始・終了文字（A〜D）が付いて読めた場合は外す
 function shipKey(raw) {
   let s = String(raw || '').toUpperCase().replace(/[\s\-]/g, '');
-  const m = s.match(/^[A-D](\d{11,12})[A-D]$/);
+  const m = s.match(/[A-D](\d{11,12})[A-D]/);      // 開始・終了文字付き（2回分つながって読めた場合も先頭だけ使う）
   if (m) s = m[1];
   return /^(?:\d{11,12}|[A-Z]{2}\d{10})$/.test(s) ? s : '';
 }
 
-let hintShown = false;
+let hintShown = false, lastOther = '';
 function onResult(result) {
   if (done || !result) return;
   let text = String(result.getText ? result.getText() : result.text || '').trim();
   if (MODE === 'ship') {
     const k = shipKey(text);
     if (!k) {
-      if (validJan(text) && !hintShown) { hintShown = true; setMsg('商品のバーコードです。送り状のバーコードを読んでください', 'error'); }
+      if (validJan(text)) {
+        if (!hintShown) { hintShown = true; setMsg('商品のバーコードです。送り状のバーコードを読んでください', 'error'); }
+      } else if (text !== lastOther) {
+        // 送り状番号の形ではない内容が読めた：原因を調べられるように、読めた内容を表示する
+        lastOther = text; hintShown = true;
+        const fmt = result.getBarcodeFormat ? (ZXingBrowser.BarcodeFormat[result.getBarcodeFormat()] || '') : '';
+        setMsg('読めた内容：' + text + (fmt ? '（' + fmt + '）' : '') + '　※送り状番号の形ではありません', 'error');
+      }
       return;
     }
     text = k;
@@ -156,12 +163,16 @@ async function start() {
     // ※ NW-7 は指定しないと読まないため、種類を明示する（2 = DecodeHintType.POSSIBLE_FORMATS）
     const F = ZXingBrowser.BarcodeFormat;
     const formats = MODE === 'ship' ? [F.CODABAR, F.ITF, F.CODE_128, F.CODE_39, F.EAN_13] : [F.EAN_13, F.EAN_8];
-    const reader = new ZXingBrowser.BrowserMultiFormatOneDReader(new Map([[2, formats]]));
+    // 3 = DecodeHintType.TRY_HARDER：横向き（縦に貼られたバーコード）や細いバーも時間をかけて探す
+    const reader = new ZXingBrowser.BrowserMultiFormatOneDReader(new Map([[2, formats], [3, true]]),
+                                                                 { delayBetweenScanAttempts: 150 });
     controls = await reader.decodeFromConstraints({
       audio: false,
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
     }, $('video'), (result) => onResult(result));
-    if (!done && !hintShown) setMsg('かざすと自動で読み取ります（10〜15cm 離すとピントが合いやすいです）');
+    if (!done && !hintShown) setMsg(MODE === 'ship'
+      ? '送り状の番号のバーコードをかざしてください（バーコードを枠の横いっぱいに・10〜20cm 離す）'
+      : 'かざすと自動で読み取ります（10〜15cm 離すとピントが合いやすいです）');
   } catch (e) {
     const name = e && e.name || '';
     if (name === 'NotAllowedError' || name === 'SecurityError') {
