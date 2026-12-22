@@ -18,6 +18,12 @@
   .frame::after { content: ""; position: absolute; left: 6%; right: 6%; top: 50%; height: 2px;
                   background: rgba(239,68,68,.85); }
   .frame.ok { border-color: var(--accent); }
+  /* 送り状：枠を小さめにして、iPad を離して（ピントが合う距離で）かざしてもらう */
+  body.ship .frame { width: min(52vw, 420px); height: min(16vw, 130px); }
+  .zoom { display: flex; gap: 8px; justify-content: center; }
+  .zoom[hidden] { display: none; }
+  .zoom button { min-width: 64px; padding: 10px 14px; min-height: 44px; background: rgba(255,255,255,.25); color: #fff; }
+  .zoom button.on { background: #fff; color: #111; font-weight: 700; }
   .top, .bottom { position: fixed; left: 0; right: 0; padding: 16px; text-align: center; }
   .top { top: 0; padding-top: max(16px, env(safe-area-inset-top)); font-size: 20px; font-weight: 700;
          text-shadow: 0 1px 4px rgba(0,0,0,.8); }
@@ -38,6 +44,7 @@
 <div class="top" id="title">バーコードを枠に入れてください</div>
 <div class="bottom">
   <div id="msg">カメラを起動しています…</div>
+  <div id="zoom" class="zoom" hidden></div>
   <div id="help" class="help" hidden></div>
   <button id="back" type="button">キャンセル（戻る）</button>
 </div>
@@ -68,7 +75,7 @@ function returnUrl() {
 }
 const RETURN = returnUrl();
 const MODE = new URLSearchParams(location.search).get('mode') === 'ship' ? 'ship' : 'jan';
-if (MODE === 'ship') $('title').textContent = '送り状のバーコードを枠に入れてください';
+if (MODE === 'ship') { $('title').textContent = '送り状のバーコードを枠に入れてください'; document.body.classList.add('ship'); }
 
 function goBack(jan) {
   if (!RETURN) { history.back(); return; }
@@ -183,7 +190,9 @@ function frameRectInVideo(v) {
   const scale = Math.max(sw / vw, sh / vh);
   const offX = (vw * scale - sw) / 2, offY = (vh * scale - sh) / 2;
   const r = $('frame').getBoundingClientRect();
-  const padY = r.height * 0.5, padX = r.width * 0.3;  // 枠より広めに読む（バーコードが枠からはみ出していても読めるように）
+  // 枠より広めに読む（バーコードが枠からはみ出していても読めるように）。
+  // 送り状は枠を小さくしたが、読む範囲は画面の横 8 割ほどを保つ（近づけすぎたときも読めるように）
+  const padY = r.height * 0.5, padX = Math.max(r.width * 0.3, (sw * 0.8 - r.width) / 2);
   let x = (r.left - padX + offX) / scale, y = (r.top - padY + offY) / scale;
   let w = (r.width + padX * 2) / scale, h = (r.height + padY * 2) / scale;
   x = Math.max(0, x); y = Math.max(0, y); w = Math.min(vw - x, w); h = Math.min(vh - y, h);
@@ -200,7 +209,8 @@ function scanOnce() {
     const full = (tick % 3 === 0);
     const angle = ANGLES[tick % ANGLES.length];          // 3 と 8 は割り切れないので、全部の組み合わせを順に試す
     const r = full ? { x: 0, y: 0, w: v.videoWidth, h: v.videoHeight } : frameRectInVideo(v);
-    const zoom = full ? Math.min(1, 1280 / r.w) : Math.min(2, Math.max(1, 1280 / r.w));
+    // 映像全体は 1280px 幅まで縮める。枠のまわりは 1280〜2400px 幅になるよう拡大・縮小する（4K の映像でも重くならないように）
+    const zoom = full ? Math.min(1, 1280 / r.w) : Math.min(3, Math.max(1280 / r.w, Math.min(1, 2400 / r.w)));
     const sideways = Math.abs(angle) === 90;           // 縦向き用は、回転後の縦横を入れ替える
     const cw = Math.round(r.w * zoom), ch = Math.round(r.h * zoom);
     canvas.width = sideways ? ch : cw; canvas.height = sideways ? cw : ch;
@@ -245,21 +255,27 @@ async function start() {
   }
   if (!reader) setupReader();
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
-    });
+    // 送り状は線が細いので、高い解像度（できれば 4K）で写す。離して写しても線が見分けられるように
+    const size = MODE === 'ship' ? { width: { ideal: 3840 }, height: { ideal: 2160 } } : { width: { ideal: 1920 }, height: { ideal: 1080 } };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: Object.assign({ facingMode: { ideal: 'environment' } }, size) });
+    } catch (e) {
+      if (e && e.name === 'OverconstrainedError') {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' } } });
+      } else throw e;
+    }
     // ピントを合わせ続ける（対応している端末だけ）
     try {
       const track = stream.getVideoTracks()[0];
       const caps = track.getCapabilities ? track.getCapabilities() : {};
       if (caps.focusMode && caps.focusMode.includes('continuous')) await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+      setupZoom(track, caps);
     } catch (e) {}
     const v = $('video');
     v.srcObject = stream;
     await v.play().catch(() => {});
     if (!done && !hintShown) setMsg(MODE === 'ship'
-      ? '送り状のバーコードをかざしてください（枠の横いっぱいに・15〜20cm 離す）'
+      ? '20〜30cm 離してかざしてください（近づけるとピントが合いません。小さく映っても読めます）'
       : 'かざすと自動で読み取ります（10〜15cm 離すとピントが合いやすいです）');
     loop();
   } catch (e) {
@@ -277,6 +293,32 @@ async function start() {
       setMsg('カメラを起動できませんでした：' + (e && e.message || e), 'error');
     }
   }
+}
+
+// カメラのズーム（対応している端末だけボタンを出す）。
+// 近づけるとピントが合わないので、離したまま大きく写せるようにする
+let zoomLevel = 0;
+function setupZoom(track, caps) {
+  const box = $('zoom');
+  box.hidden = true; box.innerHTML = '';
+  const z = caps && caps.zoom;
+  if (!z || !(z.max > z.min)) return;
+  const levels = [1, 1.5, 2, 3].filter(x => x >= z.min && x <= z.max);
+  if (levels.length < 2) return;
+  const apply = async x => {
+    try { await track.applyConstraints({ advanced: [{ zoom: x }] }); zoomLevel = x; } catch (e) { return; }
+    Array.prototype.forEach.call(box.children, btn => btn.classList.toggle('on', Number(btn.dataset.z) === x));
+  };
+  levels.forEach(x => {
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.textContent = x + '×'; btn.dataset.z = x;
+    btn.onclick = () => apply(x);
+    box.appendChild(btn);
+  });
+  box.hidden = false;
+  // 送り状は 2 倍から始める（前回選んだ倍率があればそれ）
+  const want = zoomLevel || (MODE === 'ship' && levels.includes(2) ? 2 : levels[0]);
+  apply(levels.includes(want) ? want : levels[0]);
 }
 
 // 別のアプリに切り替えたらカメラを止め、戻ってきたら再開する
