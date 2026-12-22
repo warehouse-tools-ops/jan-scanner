@@ -80,9 +80,23 @@ function returnUrl() {
 }
 const RETURN = returnUrl();
 const MODE = new URLSearchParams(location.search).get('mode') === 'ship' ? 'ship' : 'jan';
+// 別のタブで開かれたとき（popup=1）：読んだ番号を元の画面に渡してタブを閉じる（元の画面を読み込み直さないので速い）
+const POPUP = new URLSearchParams(location.search).get('popup') === '1';
 if (MODE === 'ship') { $('title').textContent = '送り状のバーコードを枠に入れてください'; document.body.classList.add('ship'); }
 
 function goBack(jan) {
+  let opener = null;
+  try { opener = POPUP && window.opener && !window.opener.closed ? window.opener : null; } catch (e) {}
+  if (opener && RETURN) {
+    try { opener.postMessage({ type: 'jan-scanner', mode: MODE, q: jan || '' }, '*'); } catch (e) {}
+    window.close();
+    // 閉じられなかったときは、今までどおり元の画面へ移動する
+    setTimeout(() => navigateBack(jan), 700);
+    return;
+  }
+  navigateBack(jan);
+}
+function navigateBack(jan) {
   if (!RETURN) { history.back(); return; }
   const u = new URL(RETURN.href);
   u.search = '';
