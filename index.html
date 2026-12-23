@@ -51,6 +51,7 @@
   <div id="msg">カメラを起動しています…</div>
   <div id="zoom" class="zoom" hidden></div>
   <div id="help" class="help" hidden></div>
+  <button id="startBtn" type="button" hidden>📷 カメラを開始</button>
   <button id="back" type="button">キャンセル（戻る）</button>
 </div>
 
@@ -216,7 +217,7 @@ function frameRectInVideo(v) {
   const r = $('frame').getBoundingClientRect();
   // 枠より広めに読む（バーコードが枠からはみ出していても読めるように）。
   // 送り状は枠を小さくしたが、読む範囲は画面の横 8 割ほどを保つ（近づけすぎたときも読めるように）
-  const padY = r.height * 0.5, padX = Math.max(r.width * 0.3, (sw * 0.8 - r.width) / 2);
+  const padY = r.height * 0.3, padX = Math.max(r.width * 0.3, (sw * 0.8 - r.width) / 2);
   let x = (r.left - padX + offX) / scale, y = (r.top - padY + offY) / scale;
   let w = (r.width + padX * 2) / scale, h = (r.height + padY * 2) / scale;
   x = Math.max(0, x); y = Math.max(0, y); w = Math.min(vw - x, w); h = Math.min(vh - y, h);
@@ -230,14 +231,15 @@ function scanOnce() {
   try {
     tick++;
     const t0 = performance.now();
-    // 基本は「枠のまわり」を角度を変えながら軽く読む。3回に1回は念入りに読む。7回に1回は映像全体を読む
-    const plan = again || { full: tick % 7 === 0, hard: tick % 3 === 0, angle: ANGLES[tick % ANGLES.length] };
+    // 基本は「枠のまわり」を角度を変えながら軽く読む。3回に1回は念入りに読む。11回に1回は映像全体を読む
+    const plan = again || { full: tick % 11 === 0, hard: tick % 3 === 0, angle: ANGLES[tick % ANGLES.length] };
     again = null;
     const full = plan.full, hard = !full && plan.hard;
-    const angle = plan.angle;                            // 7・3 と 8 は割り切れないので、全部の組み合わせを順に試す
+    const angle = plan.angle;                            // 11・3 と 8 は割り切れないので、全部の組み合わせを順に試す
     const r = full ? { x: 0, y: 0, w: v.videoWidth, h: v.videoHeight } : frameRectInVideo(v);
-    // 映像全体は 1280px 幅まで縮める。枠のまわりは 1280〜2400px 幅になるよう拡大・縮小する（4K の映像でも重くならないように）
-    const zoom = full ? Math.min(1, 1280 / r.w) : Math.min(3, Math.max(1280 / r.w, Math.min(1, 2400 / r.w)));
+    // 映像全体は幅 1000px か 縦 1300px までに縮める。枠のまわりは 1280〜1600px 幅になるよう拡大・縮小する
+    // （iPad mini 4 でも1回の読み取りが重くならないように。4K の映像を縮めても線の細かさはほぼ保てる）
+    const zoom = full ? Math.min(1, 1000 / r.w, 1300 / r.h) : Math.min(3, Math.max(1280 / r.w, Math.min(1, 1600 / r.w)));
     const sideways = Math.abs(angle) === 90;           // 縦向き用は、回転後の縦横を入れ替える
     const cw = Math.round(r.w * zoom), ch = Math.round(r.h * zoom);
     canvas.width = sideways ? ch : cw; canvas.height = sideways ? cw : ch;
@@ -273,7 +275,31 @@ function loop() {
   if (!done && stream) timer = setTimeout(loop, 40);
 }
 
+// カメラの起動（二重に起動しないようにする）。
+// 起動しないとき（前のタブがまだカメラを使っている、映像が届かないなど）は、少し待って自動でやり直し、
+// それでもだめなら「カメラを開始」ボタンを出す（ボタンを押すと確実に起動しやすい）
+let starting = false, retries = 0, watchdog = 0;
 async function start() {
+  if (starting || stream || done) return;
+  starting = true;
+  $('startBtn').hidden = true;
+  clearTimeout(watchdog);
+  watchdog = setTimeout(checkStarted, 4000);
+  try { await startCamera(); } finally { starting = false; }
+}
+function checkStarted() {
+  const v = $('video');
+  if (done || document.hidden) return;
+  if (stream && v.readyState >= 2 && v.videoWidth) return;      // 映像が届いている
+  if ($('msg').className === 'error') return;                   // 許可されていないなど、理由を表示済み
+  if (retries < 2) { retries++; stopCamera(); starting = false; start(); return; }
+  stopCamera();
+  setMsg('カメラが起動しませんでした。下のボタンを押してください', 'error');
+  $('startBtn').hidden = false;
+}
+$('startBtn').onclick = () => { retries = 0; stopCamera(); starting = false; start(); };
+
+async function startCamera() {
   if (!RETURN) {
     setMsg(MODE === 'ship' ? '出荷検品の「📷 送り状」ボタンから開いてください。' : '入荷商品ビューアの「📷」ボタンから開いてください。', 'error');
     $('back').textContent = '戻る';
@@ -327,7 +353,14 @@ async function start() {
                'このページを開き直してください。<br>または iPad の <b>「設定」→「アプリ」→「Safari」→「カメラ」</b> を「許可」にします。');
     } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
       setMsg('カメラが見つかりません。', 'error');
+    } else if ((name === 'NotReadableError' || name === 'AbortError') && retries < 3) {
+      // 前のタブやアプリがカメラを離すのを待って、やり直す
+      retries++;
+      setMsg('カメラを準備しています…');
+      clearTimeout(watchdog);
+      setTimeout(() => { starting = false; start(); }, 800);
     } else if (name === 'NotReadableError') {
+      $('startBtn').hidden = false;
       setMsg('カメラをほかのアプリが使っています。ほかのアプリを閉じてからもう一度開いてください。', 'error');
     } else {
       setMsg('カメラを起動できませんでした：' + (e && e.message || e), 'error');
@@ -364,8 +397,8 @@ function setupZoom(track, caps) {
 // 別のアプリに切り替えたらカメラを止め、戻ってきたら再開する
 document.addEventListener('visibilitychange', () => {
   if (done) return;
-  if (document.hidden) stopCamera();
-  else if (!stream) start();
+  if (document.hidden) { clearTimeout(watchdog); stopCamera(); }
+  else if (!stream) { retries = 0; start(); }
 });
 
 start();
