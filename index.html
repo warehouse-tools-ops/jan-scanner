@@ -168,7 +168,8 @@ function onResult(rawText, fmt) {
 }
 
 // ---- カメラと読み取りのループ ----
-let stream = null, timer = 0, busy = false, tick = 0, reader = null, hints = null;
+let stream = null, timer = 0, busy = false, tick = 0, reader = null, hints = null, hintsFast = null;
+let msAvg = 0;   // 1回の読み取りにかかる時間（平均）。解像度と一緒に右上に出す
 const canvas = document.createElement('canvas');
 const ctx2d = canvas.getContext('2d', { willReadFrequently: true });
 
@@ -176,22 +177,26 @@ const ctx2d = canvas.getContext('2d', { willReadFrequently: true });
 // 毎回少しずつ角度を変えて（まっすぐに直して）読む
 // 90° は縦向きに貼られたバーコード用
 const ANGLES = [0, 4, -4, 8, -8, 12, -12, 90];
+// 1回読めたら、確認の2回目は同じ角度・同じ読み方ですぐ読む（確認待ちを短くする）
+let again = null;
 
 function setupReader() {
   const F = ZXing.BarcodeFormat, H = ZXing.DecodeHintType;
   // 読むバーコードの種類：JAN（EAN-13/8）、送り状は NW-7（Codabar）・ITF・Code128・Code39
   const formats = MODE === 'ship' ? [F.CODABAR, F.ITF, F.CODE_128, F.CODE_39, F.EAN_13] : [F.EAN_13, F.EAN_8];
   hints = new Map([[H.POSSIBLE_FORMATS, formats], [H.TRY_HARDER, true]]);
+  // 念入りに読む（行を細かく何百本も調べる）のは重いので、ふだんは中央付近の十数本だけ調べる軽い読み方にする
+  hintsFast = new Map([[H.POSSIBLE_FORMATS, formats]]);
   reader = new ZXing.MultiFormatOneDReader(hints);
 }
 
 // 画像（ImageData）から読む。読めなければ null
-function decode(img) {
+function decode(img, hard) {
   const d = img.data, n = img.width * img.height, lum = new Uint8ClampedArray(n);
   for (let i = 0, j = 0; i < n; i++, j += 4) lum[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8;
   try {
     const bmp = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.RGBLuminanceSource(lum, img.width, img.height)));
-    const r = reader.decode(bmp, hints);
+    const r = reader.decode(bmp, hard ? hints : hintsFast);
     return { text: r.getText(), format: ZXing.BarcodeFormat[r.getBarcodeFormat()] || '' };
   } catch (e) { return null; }
   finally { try { reader.reset(); } catch (e) {} }
@@ -224,9 +229,12 @@ function scanOnce() {
   busy = true;
   try {
     tick++;
-    // 基本は「枠のまわり」を拡大して、角度を変えながら読む。3回に1回は映像全体を読む（こちらも角度を変える）
-    const full = (tick % 3 === 0);
-    const angle = ANGLES[tick % ANGLES.length];          // 3 と 8 は割り切れないので、全部の組み合わせを順に試す
+    const t0 = performance.now();
+    // 基本は「枠のまわり」を角度を変えながら軽く読む。3回に1回は念入りに読む。7回に1回は映像全体を読む
+    const plan = again || { full: tick % 7 === 0, hard: tick % 3 === 0, angle: ANGLES[tick % ANGLES.length] };
+    again = null;
+    const full = plan.full, hard = !full && plan.hard;
+    const angle = plan.angle;                            // 7・3 と 8 は割り切れないので、全部の組み合わせを順に試す
     const r = full ? { x: 0, y: 0, w: v.videoWidth, h: v.videoHeight } : frameRectInVideo(v);
     // 映像全体は 1280px 幅まで縮める。枠のまわりは 1280〜2400px 幅になるよう拡大・縮小する（4K の映像でも重くならないように）
     const zoom = full ? Math.min(1, 1280 / r.w) : Math.min(3, Math.max(1280 / r.w, Math.min(1, 2400 / r.w)));
@@ -240,13 +248,23 @@ function scanOnce() {
     ctx2d.translate(-cw / 2, -ch / 2);
     ctx2d.drawImage(v, r.x, r.y, r.w, r.h, 0, 0, cw, ch);
     ctx2d.restore();
-    const hit = decode(ctx2d.getImageData(0, 0, canvas.width, canvas.height));
-    if (hit) onResult(hit.text, hit.format);
+    const hit = decode(ctx2d.getImageData(0, 0, canvas.width, canvas.height), hard);
+    const ms = performance.now() - t0;
+    msAvg = msAvg ? msAvg * 0.8 + ms * 0.2 : ms;
+    if (tick % 10 === 0) showRes();
+    if (hit) { again = { full, hard, angle }; onResult(hit.text, hit.format); }
   } catch (e) {
     console.log('読み取りエラー', e);
   } finally {
     busy = false;
   }
+}
+
+// 右上に、カメラの解像度と1回の読み取り時間を出す（遅いときの目安）
+function showRes() {
+  const v = $('video');
+  if (!v.videoWidth) return;
+  $('res').textContent = 'カメラ ' + v.videoWidth + '×' + v.videoHeight + (msAvg ? '・読取 ' + Math.round(msAvg) + 'ms' : '');
 }
 
 function loop() {
@@ -293,7 +311,6 @@ async function start() {
     const v = $('video');
     v.srcObject = stream;
     // 解像度は映像が届いてから分かる（向きを変えたときも更新する）
-    const showRes = () => { if (v.videoWidth) $('res').textContent = 'カメラ ' + v.videoWidth + '×' + v.videoHeight; };
     v.onloadedmetadata = showRes; v.onresize = showRes;
     await v.play().catch(() => {});
     showRes();
