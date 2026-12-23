@@ -250,14 +250,7 @@ function scanOnce() {
     ctx2d.translate(-cw / 2, -ch / 2);
     ctx2d.drawImage(v, r.x, r.y, r.w, r.h, 0, 0, cw, ch);
     ctx2d.restore();
-    const img = ctx2d.getImageData(0, 0, canvas.width, canvas.height);
-    // 真っ黒な映像が続いていないか（ところどころの明るさを調べる）
-    let sum = 0, cnt = 0;
-    for (let i = 0; i < img.data.length; i += 4 * 97) { sum += img.data[i] + img.data[i + 1] + img.data[i + 2]; cnt++; }
-    if (angle !== 0) {}                    // 回した画像は四隅が白くなるので、まっすぐの回だけ調べる
-    else if (cnt && sum / cnt / 3 < 6) { if (!darkSince) darkSince = Date.now(); else if (Date.now() - darkSince > 2500) { busy = false; return onDark(); } }
-    else darkSince = 0;
-    const hit = decode(img, hard);
+    const hit = decode(ctx2d.getImageData(0, 0, canvas.width, canvas.height), hard);
     const ms = performance.now() - t0;
     msAvg = msAvg ? msAvg * 0.8 + ms * 0.2 : ms;
     if (tick % 10 === 0) showRes();
@@ -282,60 +275,31 @@ function loop() {
   if (!done && stream) timer = setTimeout(loop, 40);
 }
 
-// カメラの起動（二重に起動しないようにする）。
-// iPad mini 4 では 4K のカメラの起動に数秒かかるので、起動中にやり直さない（やり直すと先に取ったカメラの映像が止まり、黒い画面になる）。
-// 映像が出ているかは「再生位置が進んでいるか」で確かめ、止まっていれば1回だけやり直す。
-// それでもだめなら「カメラを開始」ボタンを出す（ボタンで起動すると確実に映りやすい）
-let starting = false, retries = 0, watchdog = 0, gen = 0, startedAt = 0;
-// 映像が真っ黒のまま続いたら（iPad mini 4 で 4K の映像を描ききれないときなど）、解像度を下げて起動し直す
-let lowRes = false, darkSince = 0, muteRestarts = 0;
-function onDark() {
-  darkSince = 0;
-  if (!lowRes) { lowRes = true; setMsg('カメラを切り替えています…'); restart(); }
-  else showStartButton();
-}
+// カメラの起動は同時に1つだけにする。
+// 新しいタブで開いたときなどに起動が2回同時に走ると、あとの起動にカメラを取られて映像が出ないことがあるため。
+// 自動でのやり直しはしない。8秒たっても映像が出なければ「カメラを開始」ボタンを出すだけ（押すと起動し直す）
+let starting = false, gen = 0, checkTimer = 0;
 async function start() {
   if (starting || stream || done) return;
-  starting = true; startedAt = Date.now();
+  starting = true;
   $('startBtn').hidden = true;
-  clearTimeout(watchdog);
-  watchdog = setTimeout(checkStarted, 5000);
   const my = ++gen;
+  clearTimeout(checkTimer);
+  checkTimer = setTimeout(() => {
+    const v = $('video');
+    if (my !== gen || done || document.hidden) return;
+    if ($('msg').className === 'error') return;          // 許可されていないなど、理由を表示済み
+    if (!stream || !v.videoWidth || v.paused) $('startBtn').hidden = false;
+  }, 8000);
   try { await startCamera(my); } finally { if (my === gen) starting = false; }
 }
-function restart() {
-  clearTimeout(watchdog);
-  stopCamera();
-  gen++;                     // 起動の途中のものは、届いても使わない
-  starting = false;
-  start();
-}
-function showStartButton() {
-  clearTimeout(watchdog);
-  stopCamera(); gen++; starting = false;
-  setMsg('カメラの映像が出ませんでした。下のボタンを押してください', 'error');
-  $('startBtn').hidden = false;
-}
-function checkStarted() {
-  const v = $('video');
-  if (done || document.hidden) return;
-  if ($('msg').className === 'error') return;                   // 許可されていないなど、理由を表示済み
-  if (!stream) {                                                 // まだ起動中：15秒までは待つ
-    if (Date.now() - startedAt < 15000) { watchdog = setTimeout(checkStarted, 2000); return; }
-    return showStartButton();
-  }
-  // 映像の再生が止められている（iPad で自動再生が許されなかった）ときは、ボタンを押してもらう（押すと再生できる）
-  if (v.paused) { v.play().catch(() => { if (!done && stream) showStartButton(); }); }
-  const t1 = v.currentTime;
-  watchdog = setTimeout(() => {
-    if (done || !stream || document.hidden) return;
-    if (v.videoWidth && v.currentTime > t1) return;              // 映像が進んでいる
-    if (retries < 1) { retries++; restart(); } else showStartButton();
-  }, 1500);
-}
+function cancelStart() { clearTimeout(checkTimer); stopCamera(); gen++; starting = false; }
 $('startBtn').onclick = () => {
-  retries = 1;               // ボタンで起動したあとは、自動のやり直しはしない
-  restart();
+  const v = $('video');
+  $('startBtn').hidden = true;
+  if (stream && v.videoWidth && v.paused) { v.play().catch(() => { $('startBtn').hidden = false; }); return; }  // 再生が止まっていただけ
+  cancelStart();
+  start();
   $('video').play().catch(() => {});
 };
 
@@ -359,7 +323,7 @@ async function startCamera(my) {
   if (!reader) setupReader();
   try {
     // 送り状は線が細いので、高い解像度（できれば 4K）で写す。離して写しても線が見分けられるように
-    const size = MODE === 'ship' && !lowRes ? { width: { ideal: 3840 }, height: { ideal: 2160 } } : { width: { ideal: 1920 }, height: { ideal: 1080 } };
+    const size = MODE === 'ship' ? { width: { ideal: 3840 }, height: { ideal: 2160 } } : { width: { ideal: 1920 }, height: { ideal: 1080 } };
     let s;
     try {
       s = await navigator.mediaDevices.getUserMedia({ audio: false, video: Object.assign({ facingMode: { ideal: 'environment' } }, size) });
@@ -368,15 +332,9 @@ async function startCamera(my) {
         s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' } } });
       } else throw e;
     }
-    // やり直したあとに、前の起動の分が遅れて届いたら、すぐ止めて使わない
+    // 起動し直したあとに、前の起動の分が遅れて届いたら、止めて使わない
     if (my !== gen || done) { s.getTracks().forEach(t => t.stop()); return; }
     stream = s;
-    // ほかのタブなどにカメラを取られて映像が止まったら、少し待って起動し直す（2回まで）
-    s.getVideoTracks().forEach(t => {
-      t.onmute = () => setTimeout(() => {
-        if (t.muted && stream === s && !done && !document.hidden && muteRestarts < 2) { muteRestarts++; restart(); }
-      }, 1500);
-    });
     // ピントを合わせ続ける（対応している端末だけ）
     try {
       const track = stream.getVideoTracks()[0];
@@ -396,7 +354,7 @@ async function startCamera(my) {
       : 'かざすと自動で読み取ります（10〜15cm 離すとピントが合いやすいです）');
     loop();
   } catch (e) {
-    if (my !== gen) return;                   // やり直したあとの古い起動の失敗は無視する
+    if (my !== gen) return;                   // 起動し直したあとの、古い起動の失敗は無視する
     stopCamera();
     const name = e && e.name || '';
     if (name === 'NotAllowedError' || name === 'SecurityError') {
@@ -405,12 +363,6 @@ async function startCamera(my) {
                'このページを開き直してください。<br>または iPad の <b>「設定」→「アプリ」→「Safari」→「カメラ」</b> を「許可」にします。');
     } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
       setMsg('カメラが見つかりません。', 'error');
-    } else if ((name === 'NotReadableError' || name === 'AbortError') && retries < 3) {
-      // 前のタブやアプリがカメラを離すのを待って、やり直す
-      retries++;
-      setMsg('カメラを準備しています…');
-      clearTimeout(watchdog);
-      setTimeout(() => { if (my === gen) restart(); }, 800);
     } else if (name === 'NotReadableError') {
       $('startBtn').hidden = false;
       setMsg('カメラをほかのアプリが使っています。ほかのアプリを閉じてからもう一度開いてください。', 'error');
@@ -449,8 +401,8 @@ function setupZoom(track, caps) {
 // 別のアプリに切り替えたらカメラを止め、戻ってきたら再開する
 document.addEventListener('visibilitychange', () => {
   if (done) return;
-  if (document.hidden) { clearTimeout(watchdog); stopCamera(); }
-  else if (!stream) { retries = 0; start(); }
+  if (document.hidden) cancelStart();
+  else if (!stream) start();
 });
 
 start();
